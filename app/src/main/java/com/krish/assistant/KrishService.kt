@@ -10,31 +10,42 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.ContactsContract
-import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.telephony.SmsManager
-import ai.picovoice.porcupine.PorcupineManager
-import ai.picovoice.porcupine.PorcupineManagerCallback
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.SpeechService
+import java.io.File
+import java.net.URL
 import java.util.Locale
+import java.util.zip.ZipInputStream
+import android.speech.RecognitionListener as AndroidListener
+import org.vosk.android.RecognitionListener as VoskListener
 
 class KrishService : Service(), TextToSpeech.OnInitListener {
-    private var porcupine: PorcupineManager? = null
+    // Change this word to rename your assistant
+    private val WAKE = "jarvis"
+    private val MODEL_NAME = "vosk-model-small-en-us-0.15"
+    private val MODEL_URL = "https://alphacephei.com/vosk/models/$MODEL_NAME.zip"
+
+    private var model: Model? = null
+    private var speechService: SpeechService? = null
     private var recognizer: SpeechRecognizer? = null
     private lateinit var tts: TextToSpeech
     private val main = Handler(Looper.getMainLooper())
-    private var torchOn = false
+    private var woke = false
 
     override fun onBind(i: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        val ch = "krish"
+        val ch = "jarvis"
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(ch, "Krish", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(ch, "Jarvis", NotificationManager.IMPORTANCE_LOW))
         val n = Notification.Builder(this, ch)
-            .setContentTitle("Krish is listening")
+            .setContentTitle("Jarvis is listening")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
         if (android.os.Build.VERSION.SDK_INT >= 29)
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
@@ -44,22 +55,73 @@ class KrishService : Service(), TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         tts.language = Locale.ENGLISH
-        startWakeWord()
+        prepareModel()
     }
 
-    private fun startWakeWord() {
+    private fun prepareModel() {
+        Thread {
+            try {
+                val dir = File(filesDir, MODEL_NAME)
+                val flag = File(dir, "ready.flag")
+                if (!flag.exists()) {
+                    main.post { say("Downloading speech model. Please wait.") }
+                    val zip = File(cacheDir, "model.zip")
+                    URL(MODEL_URL).openStream().use { input ->
+                        zip.outputStream().use { input.copyTo(it) }
+                    }
+                    val base = filesDir.canonicalPath
+                    ZipInputStream(zip.inputStream()).use { zis ->
+                        var e = zis.nextEntry
+                        while (e != null) {
+                            val out = File(filesDir, e.name)
+                            if (!out.canonicalPath.startsWith(base)) throw SecurityException("bad zip")
+                            if (e.isDirectory) out.mkdirs()
+                            else { out.parentFile?.mkdirs(); out.outputStream().use { zis.copyTo(it) } }
+                            e = zis.nextEntry
+                        }
+                    }
+                    zip.delete()
+                    flag.writeText("ok")
+                }
+                val m = Model(dir.absolutePath)
+                main.post { model = m; say("Jarvis is ready"); main.postDelayed({ startWake() }, 1500) }
+            } catch (e: Exception) {
+                main.post { say("Model setup failed: ${e.message}") }
+            }
+        }.start()
+    }
+
+    private fun startWake() {
+        val m = model ?: return
         try {
-            porcupine = PorcupineManager.Builder()
-                .setAccessKey(BuildConfig.PICOVOICE_KEY)
-                .setKeywordPath("krish_android.ppn")
-                .setSensitivity(0.7f)
-                .build(this, PorcupineManagerCallback { main.post { onWake() } })
-            porcupine?.start()
-        } catch (e: Exception) { say("Wake word setup failed: ${e.message}") }
+            woke = false
+            val rec = Recognizer(m, 16000.0f, "[\"$WAKE\", \"[unk]\"]")
+            val svc = SpeechService(rec, 16000.0f)
+            speechService = svc
+            svc.startListening(object : VoskListener {
+                override fun onPartialResult(h: String?) { check(h) }
+                override fun onResult(h: String?) { check(h) }
+                override fun onFinalResult(h: String?) {}
+                override fun onError(e: Exception?) {}
+                override fun onTimeout() {}
+            })
+        } catch (e: Exception) { say("Listening failed: ${e.message}") }
+    }
+
+    private fun check(h: String?) {
+        if (!woke && h != null && h.contains(WAKE)) {
+            woke = true
+            main.post { onWake() }
+        }
+    }
+
+    private fun stopWake() {
+        try { speechService?.shutdown() } catch (_: Exception) {}
+        speechService = null
     }
 
     private fun onWake() {
-        porcupine?.stop()
+        stopWake()
         tts.speak("Yes?", TextToSpeech.QUEUE_FLUSH, null, "yes")
         main.postDelayed({ listen() }, 900)
     }
@@ -67,7 +129,7 @@ class KrishService : Service(), TextToSpeech.OnInitListener {
     private fun listen() {
         recognizer?.destroy()
         recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-            setRecognitionListener(object : RecognitionListener {
+            setRecognitionListener(object : AndroidListener {
                 override fun onResults(r: android.os.Bundle?) {
                     val text = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
                     handle(text.lowercase())
@@ -88,7 +150,7 @@ class KrishService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun resume() { main.postDelayed({ try { porcupine?.start() } catch (_: Exception) {} }, 1500) }
+    private fun resume() { main.postDelayed({ startWake() }, 2000) }
 
     private fun handle(t: String) {
         when {
@@ -108,7 +170,7 @@ class KrishService : Service(), TextToSpeech.OnInitListener {
     private fun setTorch(on: Boolean) {
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val id = cm.cameraIdList.firstOrNull() ?: return
-        cm.setTorchMode(id, on); torchOn = on
+        cm.setTorchMode(id, on)
     }
 
     private fun numberFor(name: String): String? {
@@ -135,8 +197,9 @@ class KrishService : Service(), TextToSpeech.OnInitListener {
     private fun say(s: String) { tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "say") }
 
     override fun onDestroy() {
-        porcupine?.stop(); porcupine?.delete()
-        recognizer?.destroy(); tts.shutdown()
+        stopWake()
+        recognizer?.destroy()
+        tts.shutdown()
         super.onDestroy()
     }
 }
